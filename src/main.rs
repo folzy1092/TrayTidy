@@ -1,0 +1,543 @@
+//! TrayTidy: hide chosen apps' icons from the Windows 10 notification area.
+//!
+//! Windows has no API for this, so we talk to explorer's tray toolbar directly:
+//! enumerate its buttons (TB_GETBUTTON), find which process owns each one, and set
+//! TB_HIDEBUTTON on the ones the user picked. Hidden icons stay hidden while the
+//! program runs; "Exit" puts them back. The choice is saved in %APPDATA%\TrayTidy\hidden.txt.
+#![windows_subsystem = "windows"]
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const ID_AUTOSTART: usize = 1;
+const ID_EXIT: usize = 2;
+const ID_ICON_BASE: usize = 100;
+const TIMER_ID: usize = 1;
+const SCAN_EVERY_MS: u32 = 2000;
+const ICON_SIZE: i32 = 32;
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_NAME: &str = "TrayTidy";
+
+const TB_HIDEBUTTON: u32 = 0x0404;
+const TB_GETBUTTON: u32 = 0x0417;
+const TB_BUTTONCOUNT: u32 = 0x0418;
+const TB_GETBUTTONTEXTW: u32 = 0x044B;
+const TBSTATE_HIDDEN: u8 = 0x08;
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static CUR_ICON: AtomicIsize = AtomicIsize::new(0);
+static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new(); // exe names the user wants hidden
+static HIDDEN_BY_US: OnceLock<Mutex<HashSet<(isize, i32)>>> = OnceLock::new(); // (toolbar, button id)
+static MENU_KEYS: OnceLock<Mutex<Vec<String>>> = OnceLock::new(); // exe name per menu item
+
+fn hidden() -> &'static Mutex<HashSet<String>> {
+    HIDDEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+fn hidden_by_us() -> &'static Mutex<HashSet<(isize, i32)>> {
+    HIDDEN_BY_US.get_or_init(|| Mutex::new(HashSet::new()))
+}
+fn menu_keys() -> &'static Mutex<Vec<String>> {
+    MENU_KEYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+// ---------------------------------------------------------------- saved list
+
+fn config_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    Some(std::path::PathBuf::from(base).join("TrayTidy").join("hidden.txt"))
+}
+
+fn load_config() {
+    if let Some(text) = config_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        let mut set = hidden().lock().unwrap();
+        for line in text.lines() {
+            let name = line.trim().trim_start_matches('\u{feff}').to_lowercase();
+            if !name.is_empty() {
+                set.insert(name);
+            }
+        }
+    }
+}
+
+fn save_config() {
+    let Some(path) = config_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut names: Vec<String> = hidden().lock().unwrap().iter().cloned().collect();
+    names.sort();
+    let _ = std::fs::write(path, names.join("\n"));
+}
+
+// ---------------------------------------------------------------- explorer tray toolbar
+
+struct TrayButton {
+    toolbar: HWND,
+    id: i32,
+    hidden: bool,
+    exe: String,
+    uid: u32,
+    label: String,
+}
+
+impl TrayButton {
+    /// Key of this icon alone, used when a program has several icons (e.g. Steam).
+    fn key_one(&self) -> String {
+        format!("{}|{}", self.exe, self.uid)
+    }
+    fn wanted_in(&self, set: &HashSet<String>) -> bool {
+        set.contains(&self.exe) || set.contains(&self.key_one())
+    }
+}
+
+fn send(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
+    let mut out: usize = 0;
+    let r = unsafe { SendMessageTimeoutW(hwnd, msg, wp, lp, SMTO_ABORTIFHUNG, 1000, &mut out) };
+    if r == 0 {
+        None
+    } else {
+        Some(out as isize)
+    }
+}
+
+fn tray_toolbars() -> Vec<HWND> {
+    let mut out = Vec::new();
+    unsafe {
+        let tray = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        if !tray.is_null() {
+            let notify = FindWindowExW(tray, null_mut(), wide("TrayNotifyWnd").as_ptr(), null());
+            if !notify.is_null() {
+                let pager = FindWindowExW(notify, null_mut(), wide("SysPager").as_ptr(), null());
+                if !pager.is_null() {
+                    let mut prev: HWND = null_mut();
+                    loop {
+                        let tb = FindWindowExW(pager, prev, wide("ToolbarWindow32").as_ptr(), null());
+                        if tb.is_null() {
+                            break;
+                        }
+                        out.push(tb);
+                        prev = tb;
+                    }
+                }
+            }
+        }
+        // icons that are moved into the "^" flyout live in another window
+        let overflow = FindWindowW(wide("NotifyIconOverflowWindow").as_ptr(), null());
+        if !overflow.is_null() {
+            let tb = FindWindowExW(overflow, null_mut(), wide("ToolbarWindow32").as_ptr(), null());
+            if !tb.is_null() {
+                out.push(tb);
+            }
+        }
+    }
+    out
+}
+
+fn exe_of_window(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit('\\').next().map(|s| s.to_lowercase())
+    }
+}
+
+fn own_exe() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.file_name()?.to_string_lossy().to_lowercase())
+}
+
+fn read_remote(proc: HANDLE, addr: *const c_void, out: &mut [u8]) -> bool {
+    unsafe { ReadProcessMemory(proc, addr, out.as_mut_ptr() as *mut c_void, out.len(), null_mut()) != 0 }
+}
+
+/// All buttons of explorer's tray toolbars, with the owning program of each.
+fn scan() -> Vec<TrayButton> {
+    let mut result = Vec::new();
+    for tb in tray_toolbars() {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(tb, &mut pid);
+            let proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, 0, pid);
+            if proc.is_null() {
+                continue;
+            }
+            let buf = VirtualAllocEx(proc, null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if buf.is_null() {
+                CloseHandle(proc);
+                continue;
+            }
+            let count = send(tb, TB_BUTTONCOUNT, 0, 0).unwrap_or(0).max(0) as usize;
+            for i in 0..count {
+                if send(tb, TB_GETBUTTON, i, buf as isize).unwrap_or(0) == 0 {
+                    continue;
+                }
+                // x64 TBBUTTON: iBitmap i32, idCommand i32, fsState u8, fsStyle u8, pad[6], dwData u64, iString i64
+                let mut b = [0u8; 32];
+                if !read_remote(proc, buf, &mut b) {
+                    continue;
+                }
+                let id = i32::from_le_bytes(b[4..8].try_into().unwrap());
+                let state = b[8];
+                let data = u64::from_le_bytes(b[16..24].try_into().unwrap());
+                if data == 0 {
+                    continue;
+                }
+                // explorer's TRAYDATA starts with the HWND that owns the icon
+                let mut t = [0u8; 12];
+                if !read_remote(proc, data as *const c_void, &mut t) {
+                    continue;
+                }
+                let owner = u64::from_le_bytes(t[0..8].try_into().unwrap()) as usize as HWND;
+                let uid = u32::from_le_bytes(t[8..12].try_into().unwrap());
+                let Some(exe) = exe_of_window(owner) else { continue };
+                if exe == "explorer.exe" || own_exe().as_deref() == Some(exe.as_str()) {
+                    continue; // system icons (volume, network, clock, input indicator) and ourselves
+                }
+                let mut label = String::new();
+                if let Some(n) = send(tb, TB_GETBUTTONTEXTW, id as usize, buf as isize) {
+                    let n = (n.max(0) as usize).min(120);
+                    if n > 0 {
+                        let mut raw = vec![0u8; n * 2];
+                        if read_remote(proc, buf, &mut raw) {
+                            let w: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                            label = String::from_utf16_lossy(&w).replace(['\r', '\n'], " ");
+                        }
+                    }
+                }
+                result.push(TrayButton { toolbar: tb, id, hidden: state & TBSTATE_HIDDEN != 0, exe, uid, label });
+            }
+            VirtualFreeEx(proc, buf, 0, MEM_RELEASE);
+            CloseHandle(proc);
+        }
+    }
+    result
+}
+
+fn set_hidden(b: &TrayButton, hide: bool) {
+    send(b.toolbar, TB_HIDEBUTTON, b.id as usize, hide as isize);
+}
+
+/// Hides buttons of programs in `wanted`, and shows again the ones we hid earlier that are no longer wanted.
+fn apply(wanted: &HashSet<String>) {
+    let mut ours = hidden_by_us().lock().unwrap();
+    for b in scan() {
+        let key = (b.toolbar as isize, b.id);
+        if b.wanted_in(wanted) {
+            if !b.hidden {
+                set_hidden(&b, true);
+            }
+            ours.insert(key);
+        } else if ours.remove(&key) && b.hidden {
+            set_hidden(&b, false);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- our own tray icon
+
+fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+fn make_icon(text: &str, bg: u32, fg: u32) -> HICON {
+    unsafe {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, ICON_SIZE, ICON_SIZE);
+        let old_bmp = SelectObject(dc, bmp);
+        let brush = CreateSolidBrush(bg);
+        let rc = RECT { left: 0, top: 0, right: ICON_SIZE, bottom: ICON_SIZE };
+        FillRect(dc, &rc, brush);
+        let face = wide("Segoe UI");
+        let font = CreateFontW(-26, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, ANTIALIASED_QUALITY as u32, 0, face.as_ptr());
+        let old_font = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, fg);
+        let mut trc = rc;
+        let t = wide(text);
+        DrawTextW(dc, t.as_ptr(), -1, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_bmp);
+        let mask_bits = [0u8; (ICON_SIZE as usize / 8) * ICON_SIZE as usize];
+        let mask = CreateBitmap(ICON_SIZE, ICON_SIZE, 1, 1, mask_bits.as_ptr() as *const _);
+        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: bmp };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(font);
+        DeleteObject(brush);
+        DeleteObject(mask);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        ReleaseDC(null_mut(), screen);
+        icon
+    }
+}
+
+fn tray_data(hwnd: HWND, flags: u32) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = flags;
+    nid.uCallbackMessage = WM_TRAY;
+    nid
+}
+
+fn update_own_icon(hwnd: HWND, add: bool) {
+    let count = hidden().lock().unwrap().len();
+    let icon = make_icon("T", rgb(60, 64, 80), rgb(255, 255, 255));
+    let mut nid = tray_data(hwnd, NIF_ICON | NIF_MESSAGE | NIF_TIP);
+    nid.hIcon = icon;
+    let tip: Vec<u16> = format!("TrayTidy\n{count} hidden. Click to choose icons").encode_utf16().take(127).collect();
+    nid.szTip[..tip.len()].copy_from_slice(&tip);
+    unsafe {
+        Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
+        let old = CUR_ICON.swap(icon as isize, Relaxed);
+        if old != 0 {
+            DestroyIcon(old as HICON);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- autostart
+
+fn autostart_enabled() -> bool {
+    unsafe {
+        let mut hk: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), 0, KEY_READ, &mut hk) != 0 {
+            return false;
+        }
+        let found = RegQueryValueExW(hk, wide(RUN_NAME).as_ptr(), null(), null_mut(), null_mut(), null_mut()) == 0;
+        RegCloseKey(hk);
+        found
+    }
+}
+
+fn set_autostart(on: bool) {
+    unsafe {
+        let mut hk: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), 0, KEY_READ | KEY_WRITE, &mut hk) != 0 {
+            return;
+        }
+        let name = wide(RUN_NAME);
+        if on {
+            if let Ok(exe) = std::env::current_exe() {
+                let value = wide(&format!("\"{}\"", exe.display()));
+                RegSetValueExW(hk, name.as_ptr(), 0, REG_SZ, value.as_ptr() as *const u8, (value.len() * 2) as u32);
+            }
+        } else {
+            RegDeleteValueW(hk, name.as_ptr());
+        }
+        RegCloseKey(hk);
+    }
+}
+
+// ---------------------------------------------------------------- menu and window
+
+fn menu_label_text(exe: &str, tip: &str) -> String {
+    let tip: String = tip.chars().take(40).collect();
+    if tip.trim().is_empty() { exe.to_string() } else { format!("{exe}  -  {tip}") }
+}
+
+fn show_menu(hwnd: HWND) {
+    // what is in the tray now: one entry per program, or one per icon when a program has several
+    let buttons = scan();
+    let mut entries: Vec<(String, String)> = Vec::new(); // (saved key, label)
+    for b in &buttons {
+        let siblings = buttons.iter().filter(|o| o.exe == b.exe).count();
+        if siblings > 1 {
+            entries.push((b.key_one(), format!("{}  -  {}", b.exe, b.label.chars().take(40).collect::<String>())));
+        } else if !entries.iter().any(|(k, _)| *k == b.exe) {
+            entries.push((b.exe.clone(), menu_label_text(&b.exe, &b.label)));
+        }
+    }
+    {
+        // saved names that are not in the tray right now stay listed so they can be unchecked
+        let saved = hidden().lock().unwrap();
+        for name in saved.iter() {
+            if !entries.iter().any(|(k, _)| k == name) {
+                entries.push((name.clone(), name.clone()));
+            }
+        }
+    }
+    entries.sort();
+
+    unsafe {
+        let sub = CreatePopupMenu();
+        let saved = hidden().lock().unwrap().clone();
+        let mut keys = menu_keys().lock().unwrap();
+        keys.clear();
+        for (i, (key, label)) in entries.iter().enumerate() {
+            let flags = MF_STRING | if saved.contains(key) { MF_CHECKED } else { 0 };
+            AppendMenuW(sub, flags, ID_ICON_BASE + i, wide(&label.replace('&', "&&")).as_ptr());
+            keys.push(key.clone());
+        }
+        if entries.is_empty() {
+            AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, wide("(no icons found)").as_ptr());
+        }
+        drop(keys);
+
+        let menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_POPUP, sub as usize, wide("Hide tray icons").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let auto_flags = MF_STRING | if autostart_enabled() { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, auto_flags, ID_AUTOSTART, wide("Start with Windows").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu); // also destroys the submenu
+    }
+}
+
+fn toggle_exe(exe: &str) {
+    {
+        let mut set = hidden().lock().unwrap();
+        if !set.remove(exe) {
+            set.insert(exe.to_string());
+        }
+    }
+    save_config();
+    let wanted = hidden().lock().unwrap().clone();
+    apply(&wanted);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            let wanted = hidden().lock().unwrap().clone();
+            apply(&wanted);
+            0
+        }
+        WM_TRAY => {
+            let ev = lp as u32 & 0xFFFF;
+            if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP {
+                show_menu(hwnd);
+                update_own_icon(hwnd, false);
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = wp & 0xFFFF;
+            if id == ID_AUTOSTART {
+                set_autostart(!autostart_enabled());
+            } else if id == ID_EXIT {
+                apply(&HashSet::new()); // give every icon back before leaving
+                let nid = tray_data(hwnd, 0);
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                PostQuitMessage(0);
+            } else if id >= ID_ICON_BASE {
+                let exe = menu_keys().lock().unwrap().get(id - ID_ICON_BASE).cloned();
+                if let Some(exe) = exe {
+                    toggle_exe(&exe);
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Relaxed) => {
+            hidden_by_us().lock().unwrap().clear(); // explorer restarted: buttons are new
+            update_own_icon(hwnd, true);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// `tray-tidy.exe --list` writes what it sees in the tray to %TEMP%\traytidy_list.txt and exits.
+fn dump_list() {
+    let mut text = String::new();
+    for b in scan() {
+        text.push_str(&format!("{}\tuid={}\tid={}\thidden={}\t{}\n", b.exe, b.uid, b.id, b.hidden, b.label));
+    }
+    if let Some(dir) = std::env::var_os("TEMP") {
+        let _ = std::fs::write(std::path::PathBuf::from(dir).join("traytidy_list.txt"), text);
+    }
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--list") {
+        dump_list();
+        return;
+    }
+    unsafe {
+        let mutex = CreateMutexW(null(), 0, wide("Local\\TrayTidy").as_ptr());
+        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        load_config();
+
+        let class = wide("TrayTidyWindow");
+        let hinst = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null());
+        if hwnd.is_null() {
+            return;
+        }
+        MAIN_HWND.store(hwnd as isize, Relaxed);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Relaxed);
+
+        update_own_icon(hwnd, true);
+        let wanted = hidden().lock().unwrap().clone();
+        apply(&wanted);
+        SetTimer(hwnd, TIMER_ID, SCAN_EVERY_MS, None);
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
