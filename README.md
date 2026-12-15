@@ -16,6 +16,7 @@ Run `tray-tidy.exe`. Click its icon (the dark "T"):
 
 - **Hide tray icons**: tick the programs to hide, untick to show again. If a program has several icons (Steam), each one is listed separately.
 - **Start with Windows**
+- **Hide this icon**: removes TrayTidy's own icon. It keeps running and keeps your icons hidden. Run `tray-tidy.exe` again to bring its icon back.
 - **Exit**
 
 The choice is saved in `%APPDATA%\TrayTidy\hidden.txt`, one program per line. A program with several icons can be written as `name.exe|id` to hide only one of them.

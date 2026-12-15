@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::core::GUID;
@@ -25,8 +25,10 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_SHOW_ICON: u32 = WM_APP + 3; // sent by a second launch of the exe
 const ID_AUTOSTART: usize = 1;
 const ID_EXIT: usize = 2;
+const ID_HIDE_SELF: usize = 3;
 const ID_ICON_BASE: usize = 100;
 const TIMER_ID: usize = 1;
 const SCAN_EVERY_MS: u32 = 2000;
@@ -43,6 +45,7 @@ const TRAYDATA_GUID_OFFSET: u64 = 1092; // measured on Windows 10 22H2
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static OWN_ICON_SHOWN: AtomicBool = AtomicBool::new(true);
 static CUR_ICON: AtomicIsize = AtomicIsize::new(0);
 static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new(); // exe names the user wants hidden
 static HIDDEN_BY_US: OnceLock<Mutex<HashMap<(isize, i32), bool>>> = OnceLock::new(); // (toolbar, button id)
@@ -89,6 +92,27 @@ fn save_config() {
     let mut names: Vec<String> = hidden().lock().unwrap().iter().cloned().collect();
     names.sort();
     let _ = std::fs::write(path, names.join("\n"));
+}
+
+/// A marker file remembers that our own icon was hidden, so it stays hidden after a restart.
+fn own_icon_flag() -> Option<std::path::PathBuf> {
+    Some(config_path()?.with_file_name("own_icon_hidden"))
+}
+
+fn set_own_icon_hidden(hidden: bool) {
+    let Some(path) = own_icon_flag() else { return };
+    if hidden {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, "");
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn own_icon_hidden() -> bool {
+    own_icon_flag().map(|p| p.exists()).unwrap_or(false)
 }
 
 // ---------------------------------------------------------------- explorer tray toolbar
@@ -371,6 +395,9 @@ fn tray_data(hwnd: HWND, flags: u32) -> NOTIFYICONDATAW {
 }
 
 fn update_own_icon(hwnd: HWND, add: bool) {
+    if !OWN_ICON_SHOWN.load(Relaxed) {
+        return;
+    }
     let count = hidden().lock().unwrap().len();
     let icon = make_icon("T", rgb(60, 64, 80), rgb(255, 255, 255));
     let mut nid = tray_data(hwnd, NIF_ICON | NIF_MESSAGE | NIF_TIP);
@@ -469,6 +496,7 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let auto_flags = MF_STRING | if autostart_enabled() { MF_CHECKED } else { 0 };
         AppendMenuW(menu, auto_flags, ID_AUTOSTART, wide("Start with Windows").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_HIDE_SELF, wide("Hide this icon (run the exe again to bring it back)").as_ptr());
         AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Exit").as_ptr());
 
         let mut pt = POINT { x: 0, y: 0 };
@@ -511,6 +539,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let id = wp & 0xFFFF;
             if id == ID_AUTOSTART {
                 set_autostart(!autostart_enabled());
+            } else if id == ID_HIDE_SELF {
+                let nid = tray_data(hwnd, 0);
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                OWN_ICON_SHOWN.store(false, Relaxed);
+                set_own_icon_hidden(true);
             } else if id == ID_EXIT {
                 apply(&HashSet::new()); // give every icon back before leaving
                 let nid = tray_data(hwnd, 0);
@@ -521,6 +554,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(exe) = exe {
                     toggle_exe(&exe);
                 }
+            }
+            0
+        }
+        WM_SHOW_ICON => {
+            if !OWN_ICON_SHOWN.swap(true, Relaxed) {
+                set_own_icon_hidden(false);
+                update_own_icon(hwnd, true);
             }
             0
         }
@@ -555,10 +595,19 @@ fn main() {
     }
     unsafe {
         let mutex = CreateMutexW(null(), 0, wide("Local\\TrayTidy").as_ptr());
-        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+        if mutex.is_null() {
+            return;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // already running: a second launch just brings the tray icon back
+            let running = FindWindowW(wide("TrayTidyWindow").as_ptr(), null());
+            if !running.is_null() {
+                PostMessageW(running, WM_SHOW_ICON, 0, 0);
+            }
             return;
         }
         load_config();
+        OWN_ICON_SHOWN.store(!own_icon_hidden(), Relaxed);
 
         let class = wide("TrayTidyWindow");
         let hinst = GetModuleHandleW(null());
