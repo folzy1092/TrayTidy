@@ -235,7 +235,21 @@ fn scan() -> Vec<TrayButton> {
                 } else {
                     None
                 };
-                let Some(exe) = exe_of_window(owner) else { continue };
+                // programs running as SYSTEM (NVIDIA) cannot be opened, so fall back to the path explorer stored
+                let exe = match exe_of_window(owner) {
+                    Some(e) => e,
+                    None => {
+                        let mut p = [0u8; 520];
+                        if !read_remote(proc, (data + 48) as *const c_void, &mut p) {
+                            continue;
+                        }
+                        let w: Vec<u16> = p.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+                        match String::from_utf16_lossy(&w).rsplit('\\').next() {
+                            Some(name) if name.to_lowercase().ends_with(".exe") => name.to_lowercase(),
+                            _ => continue,
+                        }
+                    }
+                };
                 if exe == "explorer.exe" || own_exe().as_deref() == Some(exe.as_str()) {
                     continue; // system icons (volume, network, clock, input indicator) and ourselves
                 }
