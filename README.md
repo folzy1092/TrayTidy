@@ -6,6 +6,10 @@ TrayTidy finds which program owns each tray icon and asks explorer, through the 
 Explorer then re-lays the tray out, so there is no empty gap and no need for the "^" overflow arrow.
 Hidden icons stay hidden while TrayTidy runs. Exit brings them all back.
 
+## Download
+
+Get `tray-tidy.exe` from [Releases](../../releases/latest). One small file, no installer, no runtime needed.
+
 ## Use
 
 Run `tray-tidy.exe`. Click its icon (the dark "T"):
