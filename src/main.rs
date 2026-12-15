@@ -1,9 +1,9 @@
 //! TrayTidy: hide chosen apps' icons from the Windows 10 notification area.
 //!
-//! Windows has no API for this, so we talk to explorer's tray toolbar directly:
-//! enumerate its buttons (TB_GETBUTTON), find which process owns each one, and set
-//! TB_HIDEBUTTON on the ones the user picked. Hidden icons stay hidden while the
-//! program runs; "Exit" puts them back. The choice is saved in %APPDATA%\TrayTidy\hidden.txt.
+//! We read explorer's tray toolbar (TB_GETBUTTON) to find which program owns each icon,
+//! then ask explorer through its normal icon API (Shell_NotifyIcon, NIM_MODIFY + NIS_HIDDEN)
+//! to hide the ones the user picked. Explorer then re-lays the tray out, so no gap is left.
+//! Hidden icons stay hidden while the program runs; "Exit" puts them back. The choice is saved in %APPDATA%\TrayTidy\hidden.txt.
 #![windows_subsystem = "windows"]
 
 use std::collections::HashSet;
@@ -33,7 +33,6 @@ const ICON_SIZE: i32 = 32;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_NAME: &str = "TrayTidy";
 
-const TB_HIDEBUTTON: u32 = 0x0404;
 const TB_GETBUTTON: u32 = 0x0417;
 const TB_BUTTONCOUNT: u32 = 0x0418;
 const TB_GETBUTTONTEXTW: u32 = 0x044B;
@@ -97,6 +96,7 @@ struct TrayButton {
     hidden: bool,
     exe: String,
     uid: u32,
+    owner: HWND,
     label: String,
 }
 
@@ -239,7 +239,7 @@ fn scan() -> Vec<TrayButton> {
                         }
                     }
                 }
-                result.push(TrayButton { toolbar: tb, id, hidden: state & TBSTATE_HIDDEN != 0, exe, uid, label });
+                result.push(TrayButton { toolbar: tb, id, hidden: state & TBSTATE_HIDDEN != 0, exe, uid, owner, label });
             }
             VirtualFreeEx(proc, buf, 0, MEM_RELEASE);
             CloseHandle(proc);
@@ -248,22 +248,29 @@ fn scan() -> Vec<TrayButton> {
     result
 }
 
-fn set_hidden(b: &TrayButton, hide: bool) {
-    send(b.toolbar, TB_HIDEBUTTON, b.id as usize, hide as isize);
+/// Asks explorer (through its normal icon API) to hide or show someone else's icon: NIM_MODIFY + NIS_HIDDEN.
+fn set_state_hidden(b: &TrayButton, hide: bool) -> bool {
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = b.owner;
+    nid.uID = b.uid;
+    nid.uFlags = NIF_STATE;
+    nid.dwState = if hide { NIS_HIDDEN } else { 0 };
+    nid.dwStateMask = NIS_HIDDEN;
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
 }
 
-/// Hides buttons of programs in `wanted`, and shows again the ones we hid earlier that are no longer wanted.
+/// Hides icons of programs in `wanted`, and shows again the ones we hid earlier that are no longer wanted.
 fn apply(wanted: &HashSet<String>) {
     let mut ours = hidden_by_us().lock().unwrap();
     for b in scan() {
         let key = (b.toolbar as isize, b.id);
         if b.wanted_in(wanted) {
-            if !b.hidden {
-                set_hidden(&b, true);
+            if !b.hidden && set_state_hidden(&b, true) {
+                ours.insert(key);
             }
-            ours.insert(key);
         } else if ours.remove(&key) && b.hidden {
-            set_hidden(&b, false);
+            set_state_hidden(&b, false);
         }
     }
 }

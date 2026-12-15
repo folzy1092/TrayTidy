@@ -2,7 +2,8 @@
 
 Hides chosen apps' icons from the Windows 10 notification area (the small icons next to the clock).
 
-Windows has no API for this, so TrayTidy talks to explorer's tray toolbar directly and hides the buttons you pick.
+TrayTidy finds which program owns each tray icon and asks explorer, through the normal icon API, to hide the ones you pick.
+Explorer then re-lays the tray out, so there is no empty gap and no need for the "^" overflow arrow.
 Hidden icons stay hidden while TrayTidy runs. Exit brings them all back.
 
 ## Use
@@ -25,6 +26,7 @@ cargo build --release
 
 ## Limits
 
-- It relies on how Windows 10 builds the tray, so a big Windows update can break it.
+- It reads explorer's internal tray data, so a big Windows update can break it.
+- A program that re-adds its icon (for example after explorer restarts) is hidden again within a couple of seconds.
 - Icons of Windows itself (volume, network, clock, input language) are not touched.
 - Process Lasso's tray menu is not reachable while its icon is hidden.
