@@ -6,7 +6,7 @@
 //! Hidden icons stay hidden while the program runs; "Exit" puts them back. The choice is saved in %APPDATA%\TrayTidy\hidden.txt.
 #![windows_subsystem = "windows"]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -33,6 +33,7 @@ const ICON_SIZE: i32 = 32;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_NAME: &str = "TrayTidy";
 
+const TB_HIDEBUTTON: u32 = 0x0404;
 const TB_GETBUTTON: u32 = 0x0417;
 const TB_BUTTONCOUNT: u32 = 0x0418;
 const TB_GETBUTTONTEXTW: u32 = 0x044B;
@@ -42,14 +43,14 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static CUR_ICON: AtomicIsize = AtomicIsize::new(0);
 static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new(); // exe names the user wants hidden
-static HIDDEN_BY_US: OnceLock<Mutex<HashSet<(isize, i32)>>> = OnceLock::new(); // (toolbar, button id)
+static HIDDEN_BY_US: OnceLock<Mutex<HashMap<(isize, i32), bool>>> = OnceLock::new(); // (toolbar, button id)
 static MENU_KEYS: OnceLock<Mutex<Vec<String>>> = OnceLock::new(); // exe name per menu item
 
 fn hidden() -> &'static Mutex<HashSet<String>> {
     HIDDEN.get_or_init(|| Mutex::new(HashSet::new()))
 }
-fn hidden_by_us() -> &'static Mutex<HashSet<(isize, i32)>> {
-    HIDDEN_BY_US.get_or_init(|| Mutex::new(HashSet::new()))
+fn hidden_by_us() -> &'static Mutex<HashMap<(isize, i32), bool>> {
+    HIDDEN_BY_US.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn menu_keys() -> &'static Mutex<Vec<String>> {
     MENU_KEYS.get_or_init(|| Mutex::new(Vec::new()))
@@ -260,17 +261,34 @@ fn set_state_hidden(b: &TrayButton, hide: bool) -> bool {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
 }
 
+/// Fallback for icons explorer refuses to hide through its icon API (some system and elevated programs):
+/// the toolbar button is hidden directly. That works, but explorer keeps the empty slot.
+fn set_button_hidden(b: &TrayButton, hide: bool) {
+    send(b.toolbar, TB_HIDEBUTTON, b.id as usize, hide as isize);
+}
+
 /// Hides icons of programs in `wanted`, and shows again the ones we hid earlier that are no longer wanted.
 fn apply(wanted: &HashSet<String>) {
     let mut ours = hidden_by_us().lock().unwrap();
     for b in scan() {
         let key = (b.toolbar as isize, b.id);
         if b.wanted_in(wanted) {
-            if !b.hidden && set_state_hidden(&b, true) {
-                ours.insert(key);
+            if !b.hidden {
+                if set_state_hidden(&b, true) {
+                    ours.insert(key, false);
+                } else {
+                    set_button_hidden(&b, true);
+                    ours.insert(key, true);
+                }
             }
-        } else if ours.remove(&key) && b.hidden {
-            set_state_hidden(&b, false);
+        } else if let Some(via_toolbar) = ours.remove(&key) {
+            if b.hidden {
+                if via_toolbar {
+                    set_button_hidden(&b, false);
+                } else {
+                    set_state_hidden(&b, false);
+                }
+            }
         }
     }
 }
