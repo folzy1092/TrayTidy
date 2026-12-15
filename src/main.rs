@@ -13,6 +13,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -38,6 +39,7 @@ const TB_GETBUTTON: u32 = 0x0417;
 const TB_BUTTONCOUNT: u32 = 0x0418;
 const TB_GETBUTTONTEXTW: u32 = 0x044B;
 const TBSTATE_HIDDEN: u8 = 0x08;
+const TRAYDATA_GUID_OFFSET: u64 = 1092; // measured on Windows 10 22H2
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -98,6 +100,7 @@ struct TrayButton {
     exe: String,
     uid: u32,
     owner: HWND,
+    guid: Option<GUID>, // icons registered with NIF_GUID must be addressed by it
     label: String,
 }
 
@@ -225,6 +228,13 @@ fn scan() -> Vec<TrayButton> {
                 }
                 let owner = u64::from_le_bytes(t[0..8].try_into().unwrap()) as usize as HWND;
                 let uid = u32::from_le_bytes(t[8..12].try_into().unwrap());
+                // explorer keeps the icon's GUID (NIF_GUID) at a fixed offset of its record; all zeros = none
+                let mut g = [0u8; 16];
+                let guid = if read_remote(proc, (data + TRAYDATA_GUID_OFFSET) as *const c_void, &mut g) && g != [0u8; 16] {
+                    Some(std::ptr::read_unaligned(g.as_ptr() as *const GUID))
+                } else {
+                    None
+                };
                 let Some(exe) = exe_of_window(owner) else { continue };
                 if exe == "explorer.exe" || own_exe().as_deref() == Some(exe.as_str()) {
                     continue; // system icons (volume, network, clock, input indicator) and ourselves
@@ -240,7 +250,7 @@ fn scan() -> Vec<TrayButton> {
                         }
                     }
                 }
-                result.push(TrayButton { toolbar: tb, id, hidden: state & TBSTATE_HIDDEN != 0, exe, uid, owner, label });
+                result.push(TrayButton { toolbar: tb, id, hidden: state & TBSTATE_HIDDEN != 0, exe, uid, owner, guid, label });
             }
             VirtualFreeEx(proc, buf, 0, MEM_RELEASE);
             CloseHandle(proc);
@@ -256,6 +266,10 @@ fn set_state_hidden(b: &TrayButton, hide: bool) -> bool {
     nid.hWnd = b.owner;
     nid.uID = b.uid;
     nid.uFlags = NIF_STATE;
+    if let Some(g) = b.guid {
+        nid.uFlags |= NIF_GUID;
+        nid.guidItem = g;
+    }
     nid.dwState = if hide { NIS_HIDDEN } else { 0 };
     nid.dwStateMask = NIS_HIDDEN;
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
