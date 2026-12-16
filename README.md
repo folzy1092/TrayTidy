@@ -15,7 +15,7 @@ Get `tray-tidy.exe` from [Releases](../../releases/latest). One small file, no i
 Run `tray-tidy.exe`. Click its icon (the dark "T"):
 
 - **Hide tray icons**: tick the programs to hide, untick to show again. If a program has several icons (Steam), each one is listed separately.
-- **Start with Windows**
+- **Start with Windows**: runs TrayTidy at sign-in and reapplies your saved choices as icons appear. On upgrade, an enabled startup entry is moved to a per-user Windows Task Scheduler task.
 - **Hide this icon**: removes TrayTidy's own icon. It keeps running and keeps your icons hidden. Run `tray-tidy.exe` again to bring its icon back.
 - **Exit**
 

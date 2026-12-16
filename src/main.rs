@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -46,6 +48,7 @@ const TRAYDATA_GUID_OFFSET: u64 = 1092; // measured on Windows 10 22H2
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static OWN_ICON_SHOWN: AtomicBool = AtomicBool::new(true);
+static OWN_ICON_ADDED: AtomicBool = AtomicBool::new(false);
 static CUR_ICON: AtomicIsize = AtomicIsize::new(0);
 static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new(); // exe names the user wants hidden
 static HIDDEN_BY_US: OnceLock<Mutex<HashMap<(isize, i32), bool>>> = OnceLock::new(); // (toolbar, button id)
@@ -405,7 +408,8 @@ fn update_own_icon(hwnd: HWND, add: bool) {
     let tip: Vec<u16> = format!("TrayTidy\n{count} hidden. Click to choose icons").encode_utf16().take(127).collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     unsafe {
-        Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
+        let added = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid) != 0;
+        OWN_ICON_ADDED.store(added, Relaxed);
         let old = CUR_ICON.swap(icon as isize, Relaxed);
         if old != 0 {
             DestroyIcon(old as HICON);
@@ -415,7 +419,7 @@ fn update_own_icon(hwnd: HWND, add: bool) {
 
 // ---------------------------------------------------------------- autostart
 
-fn autostart_enabled() -> bool {
+fn legacy_autostart_registered() -> bool {
     unsafe {
         let mut hk: HKEY = null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), 0, KEY_READ, &mut hk) != 0 {
@@ -427,23 +431,57 @@ fn autostart_enabled() -> bool {
     }
 }
 
-fn set_autostart(on: bool) {
-    unsafe {
-        let mut hk: HKEY = null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), 0, KEY_READ | KEY_WRITE, &mut hk) != 0 {
-            return;
-        }
-        let name = wide(RUN_NAME);
-        if on {
-            if let Ok(exe) = std::env::current_exe() {
-                let value = wide(&format!("\"{}\"", exe.display()));
-                RegSetValueExW(hk, name.as_ptr(), 0, REG_SZ, value.as_ptr() as *const u8, (value.len() * 2) as u32);
-            }
-        } else {
-            RegDeleteValueW(hk, name.as_ptr());
-        }
-        RegCloseKey(hk);
+fn legacy_autostart_enabled() -> bool {
+    if !legacy_autostart_registered() {
+        return false;
     }
+    let path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+    let mut state = [0u8; 12];
+    let mut size = state.len() as u32;
+    unsafe {
+        let result = RegGetValueW(HKEY_CURRENT_USER, path.as_ptr(), wide(RUN_NAME).as_ptr(),
+            RRF_RT_REG_BINARY, null_mut(), state.as_mut_ptr().cast(), &mut size);
+        result != ERROR_SUCCESS || size == 0 || state[0] & 1 == 0
+    }
+}
+
+fn remove_legacy_autostart() -> bool {
+    unsafe {
+        let mut key = null_mut();
+        let result = RegOpenKeyExW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), 0, KEY_SET_VALUE, &mut key);
+        if result != ERROR_SUCCESS {
+            return result == ERROR_FILE_NOT_FOUND;
+        }
+        let result = RegDeleteValueW(key, wide(RUN_NAME).as_ptr());
+        RegCloseKey(key);
+        result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND
+    }
+}
+
+fn autostart_task(action: &str) -> Option<i32> {
+    let powershell = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("autostart.ps1")])
+        .env("TRAYTIDY_AUTOSTART_ACTION", action)
+        .env("TRAYTIDY_AUTOSTART_EXE", std::env::current_exe().ok()?)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .ok()?
+        .code()
+}
+
+fn autostart_enabled() -> bool {
+    legacy_autostart_enabled() || autostart_task("status") == Some(0)
+}
+
+fn set_autostart(on: bool) -> bool {
+    let changed = if on {
+        autostart_task("enable") == Some(0)
+    } else {
+        matches!(autostart_task("disable"), Some(0 | 2))
+    };
+    changed && remove_legacy_autostart()
 }
 
 // ---------------------------------------------------------------- menu and window
@@ -523,6 +561,9 @@ fn toggle_exe(exe: &str) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => {
+            if !OWN_ICON_ADDED.load(Relaxed) {
+                update_own_icon(hwnd, true);
+            }
             let wanted = hidden().lock().unwrap().clone();
             apply(&wanted);
             0
@@ -538,11 +579,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_COMMAND => {
             let id = wp & 0xFFFF;
             if id == ID_AUTOSTART {
-                set_autostart(!autostart_enabled());
+                if !set_autostart(!autostart_enabled()) {
+                    MessageBoxW(hwnd, wide("Could not change Start with Windows.").as_ptr(),
+                        wide("TrayTidy").as_ptr(), MB_OK | MB_ICONERROR);
+                }
             } else if id == ID_HIDE_SELF {
                 let nid = tray_data(hwnd, 0);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 OWN_ICON_SHOWN.store(false, Relaxed);
+                OWN_ICON_ADDED.store(false, Relaxed);
                 set_own_icon_hidden(true);
             } else if id == ID_EXIT {
                 apply(&HashSet::new()); // give every icon back before leaving
@@ -570,6 +615,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         m if m != 0 && m == TASKBAR_CREATED.load(Relaxed) => {
             hidden_by_us().lock().unwrap().clear(); // explorer restarted: buttons are new
+            OWN_ICON_ADDED.store(false, Relaxed);
             update_own_icon(hwnd, true);
             0
         }
@@ -589,10 +635,12 @@ fn dump_list() {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--list") {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|a| a == "--list") {
         dump_list();
         return;
     }
+    let from_autostart = args.iter().any(|a| a == "--autostart");
     unsafe {
         let mutex = CreateMutexW(null(), 0, wide("Local\\TrayTidy").as_ptr());
         if mutex.is_null() {
@@ -601,7 +649,7 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // already running: a second launch just brings the tray icon back
             let running = FindWindowW(wide("TrayTidyWindow").as_ptr(), null());
-            if !running.is_null() {
+            if !from_autostart && !running.is_null() {
                 PostMessageW(running, WM_SHOW_ICON, 0, 0);
             }
             return;
@@ -635,6 +683,9 @@ fn main() {
         let wanted = hidden().lock().unwrap().clone();
         apply(&wanted);
         SetTimer(hwnd, TIMER_ID, SCAN_EVERY_MS, None);
+        if !from_autostart && legacy_autostart_enabled() {
+            set_autostart(true);
+        }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
