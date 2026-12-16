@@ -14,12 +14,13 @@ Get `tray-tidy.exe` from [Releases](../../releases/latest). One small file, no i
 
 Run `tray-tidy.exe`. Click its icon (the dark "T"):
 
-- **Hide tray icons**: tick the programs to hide, untick to show again. If a program has several icons (Steam), each one is listed separately.
+- **Hide selected icons**: tick the programs to hide. If a program has several icons (Steam), you can select the whole program or individual icons.
+- **Templates**: choose **New blacklist** to hide selected icons, or **New whitelist** to keep only selected icons. Name the template, then edit its selection in the tray menu. **Default list** switches back to your original choices. TrayTidy remembers the active template at sign-in.
 - **Start with Windows**: runs TrayTidy at sign-in and reapplies your saved choices as icons appear. On upgrade, an enabled startup entry is moved to a per-user Windows Task Scheduler task.
 - **Hide this icon**: removes TrayTidy's own icon. It keeps running and keeps your icons hidden. Run `tray-tidy.exe` again to bring its icon back.
 - **Exit**
 
-The choice is saved in `%APPDATA%\TrayTidy\hidden.txt`, one program per line. A program with several icons can be written as `name.exe|id` to hide only one of them.
+The default list is saved in `%APPDATA%\TrayTidy\hidden.txt`, one program per line. A program with several icons can be written as `name.exe|id` to hide only one of them. Named templates and the active template are saved in `presets.json` in the same directory.
 
 `tray-tidy.exe --list` writes the icons it sees to `%TEMP%\traytidy_list.txt`.
 

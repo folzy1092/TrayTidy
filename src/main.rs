@@ -26,12 +26,19 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+mod presets;
+use presets::{Mode, Presets, Rules};
+
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_ICON: u32 = WM_APP + 3; // sent by a second launch of the exe
 const ID_AUTOSTART: usize = 1;
 const ID_EXIT: usize = 2;
 const ID_HIDE_SELF: usize = 3;
+const ID_NEW_BLACKLIST: usize = 4;
+const ID_NEW_WHITELIST: usize = 5;
+const ID_DEFAULT_PRESET: usize = 6;
 const ID_ICON_BASE: usize = 100;
+const ID_PRESET_BASE: usize = 0x8000;
 const TIMER_ID: usize = 1;
 const SCAN_EVERY_MS: u32 = 2000;
 const ICON_SIZE: i32 = 32;
@@ -51,6 +58,7 @@ static OWN_ICON_SHOWN: AtomicBool = AtomicBool::new(true);
 static OWN_ICON_ADDED: AtomicBool = AtomicBool::new(false);
 static CUR_ICON: AtomicIsize = AtomicIsize::new(0);
 static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new(); // exe names the user wants hidden
+static PRESETS: OnceLock<Mutex<Presets>> = OnceLock::new();
 static HIDDEN_BY_US: OnceLock<Mutex<HashMap<(isize, i32), bool>>> = OnceLock::new(); // (toolbar, button id)
 static MENU_KEYS: OnceLock<Mutex<Vec<String>>> = OnceLock::new(); // exe name per menu item
 
@@ -62,6 +70,33 @@ fn hidden_by_us() -> &'static Mutex<HashMap<(isize, i32), bool>> {
 }
 fn menu_keys() -> &'static Mutex<Vec<String>> {
     MENU_KEYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn preset_path() -> Option<std::path::PathBuf> {
+    Some(config_path()?.with_file_name("presets.json"))
+}
+
+fn presets() -> &'static Mutex<Presets> {
+    PRESETS.get_or_init(|| Mutex::new(Presets::default()))
+}
+
+fn current_rules() -> Rules {
+    presets().lock().unwrap().active_rules().cloned().unwrap_or_else(|| Rules {
+        mode: Mode::Blacklist,
+        keys: hidden().lock().unwrap().clone(),
+    })
+}
+
+fn update_presets(change: impl FnOnce(&mut Presets)) -> bool {
+    let Some(path) = preset_path() else { return false };
+    let mut current = presets().lock().unwrap();
+    let mut updated = current.clone();
+    change(&mut updated);
+    if updated.save(&path).is_err() {
+        return false;
+    }
+    *current = updated;
+    true
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -135,9 +170,6 @@ impl TrayButton {
     /// Key of this icon alone, used when a program has several icons (e.g. Steam).
     fn key_one(&self) -> String {
         format!("{}|{}", self.exe, self.uid)
-    }
-    fn wanted_in(&self, set: &HashSet<String>) -> bool {
-        set.contains(&self.exe) || set.contains(&self.key_one())
     }
 }
 
@@ -323,11 +355,11 @@ fn set_button_hidden(b: &TrayButton, hide: bool) {
 }
 
 /// Hides icons of programs in `wanted`, and shows again the ones we hid earlier that are no longer wanted.
-fn apply(wanted: &HashSet<String>) {
+fn apply(rules: &Rules) {
     let mut ours = hidden_by_us().lock().unwrap();
     for b in scan() {
         let key = (b.toolbar as isize, b.id);
-        if b.wanted_in(wanted) {
+        if rules.hides(&b.exe, &b.key_one()) {
             if !b.hidden {
                 if set_state_hidden(&b, true) {
                     ours.insert(key, false);
@@ -401,11 +433,10 @@ fn update_own_icon(hwnd: HWND, add: bool) {
     if !OWN_ICON_SHOWN.load(Relaxed) {
         return;
     }
-    let count = hidden().lock().unwrap().len();
     let icon = make_icon("T", rgb(60, 64, 80), rgb(255, 255, 255));
     let mut nid = tray_data(hwnd, NIF_ICON | NIF_MESSAGE | NIF_TIP);
     nid.hIcon = icon;
-    let tip: Vec<u16> = format!("TrayTidy\n{count} hidden. Click to choose icons").encode_utf16().take(127).collect();
+    let tip: Vec<u16> = "TrayTidy\nClick to choose icons".encode_utf16().collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     unsafe {
         let added = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid) != 0;
@@ -458,14 +489,19 @@ fn remove_legacy_autostart() -> bool {
     }
 }
 
-fn autostart_task(action: &str) -> Option<i32> {
+fn powershell(script: &str) -> Option<Command> {
     let powershell = std::path::PathBuf::from(std::env::var_os("SystemRoot")?)
         .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-    Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("autostart.ps1")])
+    let mut command = Command::new(powershell);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW);
+    Some(command)
+}
+
+fn autostart_task(action: &str) -> Option<i32> {
+    powershell(include_str!("autostart.ps1"))?
         .env("TRAYTIDY_AUTOSTART_ACTION", action)
         .env("TRAYTIDY_AUTOSTART_EXE", std::env::current_exe().ok()?)
-        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .ok()?
         .code()
@@ -491,22 +527,55 @@ fn menu_label_text(exe: &str, tip: &str) -> String {
     if tip.trim().is_empty() { exe.to_string() } else { format!("{exe}  -  {tip}") }
 }
 
+fn ask_preset_name() -> Option<String> {
+    let output = powershell(
+        "Add-Type -AssemblyName Microsoft.VisualBasic
+        $name = [Microsoft.VisualBasic.Interaction]::InputBox('Name', 'New TrayTidy template')
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        [Console]::Write($name)",
+    )?.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(output.stdout).ok()?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn show_error(hwnd: HWND, message: &str) {
+    unsafe {
+        MessageBoxW(hwnd, wide(message).as_ptr(), wide("TrayTidy").as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 fn show_menu(hwnd: HWND) {
-    // what is in the tray now: one entry per program, or one per icon when a program has several
+    // List programs and offer individual controls for apps with multiple icons.
     let buttons = scan();
+    let rules = current_rules();
     let mut entries: Vec<(String, String)> = Vec::new(); // (saved key, label)
     for b in &buttons {
         let siblings = buttons.iter().filter(|o| o.exe == b.exe).count();
-        if siblings > 1 {
-            entries.push((b.key_one(), format!("{}  -  {}", b.exe, b.label.chars().take(40).collect::<String>())));
-        } else if !entries.iter().any(|(k, _)| *k == b.exe) {
-            entries.push((b.exe.clone(), menu_label_text(&b.exe, &b.label)));
+        if !entries.iter().any(|(key, _)| key == &b.exe) {
+            let label = if siblings > 1 {
+                format!("{} (all icons)", b.exe)
+            } else {
+                menu_label_text(&b.exe, &b.label)
+            };
+            entries.push((b.exe.clone(), label));
+        }
+        let icon_key = b.key_one();
+        if (siblings > 1 || rules.keys.contains(&icon_key))
+            && !entries.iter().any(|(key, _)| key == &icon_key)
+        {
+            entries.push((icon_key, menu_label_text(&b.exe, &b.label)));
         }
     }
     {
         // saved names that are not in the tray right now stay listed so they can be unchecked
-        let saved = hidden().lock().unwrap();
-        for name in saved.iter() {
+        for name in &rules.keys {
             if !entries.iter().any(|(k, _)| k == name) {
                 entries.push((name.clone(), name.clone()));
             }
@@ -516,11 +585,10 @@ fn show_menu(hwnd: HWND) {
 
     unsafe {
         let sub = CreatePopupMenu();
-        let saved = hidden().lock().unwrap().clone();
         let mut keys = menu_keys().lock().unwrap();
         keys.clear();
         for (i, (key, label)) in entries.iter().enumerate() {
-            let flags = MF_STRING | if saved.contains(key) { MF_CHECKED } else { 0 };
+            let flags = MF_STRING | if rules.keys.contains(key) { MF_CHECKED } else { 0 };
             AppendMenuW(sub, flags, ID_ICON_BASE + i, wide(&label.replace('&', "&&")).as_ptr());
             keys.push(key.clone());
         }
@@ -529,8 +597,27 @@ fn show_menu(hwnd: HWND) {
         }
         drop(keys);
 
+        let templates = CreatePopupMenu();
+        {
+            let presets = presets().lock().unwrap();
+            let checked = if presets.active_rules().is_none() { MF_CHECKED } else { 0 };
+            AppendMenuW(templates, MF_STRING | checked, ID_DEFAULT_PRESET, wide("Default list").as_ptr());
+            for (i, name) in presets.named.keys().enumerate() {
+                let checked = if presets.active.as_ref() == Some(name) { MF_CHECKED } else { 0 };
+                AppendMenuW(templates, MF_STRING | checked, ID_PRESET_BASE + i, wide(&name.replace('&', "&&")).as_ptr());
+            }
+        }
+        AppendMenuW(templates, MF_SEPARATOR, 0, null());
+        AppendMenuW(templates, MF_STRING, ID_NEW_BLACKLIST, wide("New blacklist...").as_ptr());
+        AppendMenuW(templates, MF_STRING, ID_NEW_WHITELIST, wide("New whitelist...").as_ptr());
+
         let menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_POPUP, sub as usize, wide("Hide tray icons").as_ptr());
+        let rule_label = match rules.mode {
+            Mode::Blacklist => "Hide selected icons",
+            Mode::Whitelist => "Keep selected icons",
+        };
+        AppendMenuW(menu, MF_POPUP, sub as usize, wide(rule_label).as_ptr());
+        AppendMenuW(menu, MF_POPUP, templates as usize, wide("Templates").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let auto_flags = MF_STRING | if autostart_enabled() { MF_CHECKED } else { 0 };
         AppendMenuW(menu, auto_flags, ID_AUTOSTART, wide("Start with Windows").as_ptr());
@@ -546,16 +633,56 @@ fn show_menu(hwnd: HWND) {
     }
 }
 
-fn toggle_exe(exe: &str) {
-    {
-        let mut set = hidden().lock().unwrap();
-        if !set.remove(exe) {
-            set.insert(exe.to_string());
-        }
+fn toggle_key(keys: &mut HashSet<String>, key: &str) {
+    if !keys.remove(key) {
+        keys.insert(key.to_string());
     }
-    save_config();
-    let wanted = hidden().lock().unwrap().clone();
-    apply(&wanted);
+}
+
+fn toggle_exe(hwnd: HWND, key: &str) {
+    let active = presets().lock().unwrap().active.clone();
+    if let Some(name) = active {
+        if !update_presets(|presets| {
+            if let Some(rules) = presets.named.get_mut(&name) {
+                toggle_key(&mut rules.keys, key);
+            }
+        }) {
+            show_error(hwnd, "Could not save the template.");
+        }
+    } else {
+        let mut set = hidden().lock().unwrap();
+        toggle_key(&mut set, key);
+        drop(set);
+        save_config();
+    }
+    apply(&current_rules());
+}
+
+fn create_preset(hwnd: HWND, mode: Mode) {
+    let Some(name) = ask_preset_name() else { return };
+    let duplicate = presets().lock().unwrap().named.keys().any(|existing| {
+        existing.to_lowercase() == name.to_lowercase()
+    });
+    if duplicate || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        show_error(hwnd, "Use a unique template name of up to 80 characters.");
+        return;
+    }
+    if update_presets(|presets| {
+        presets.named.insert(name.clone(), Rules { mode, keys: HashSet::new() });
+        presets.active = Some(name);
+    }) {
+        apply(&current_rules());
+    } else {
+        show_error(hwnd, "Could not save the template.");
+    }
+}
+
+fn select_preset(hwnd: HWND, name: Option<String>) {
+    if update_presets(|presets| presets.active = name) {
+        apply(&current_rules());
+    } else {
+        show_error(hwnd, "Could not save the active template.");
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -564,8 +691,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !OWN_ICON_ADDED.load(Relaxed) {
                 update_own_icon(hwnd, true);
             }
-            let wanted = hidden().lock().unwrap().clone();
-            apply(&wanted);
+            apply(&current_rules());
             0
         }
         WM_TRAY => {
@@ -580,8 +706,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let id = wp & 0xFFFF;
             if id == ID_AUTOSTART {
                 if !set_autostart(!autostart_enabled()) {
-                    MessageBoxW(hwnd, wide("Could not change Start with Windows.").as_ptr(),
-                        wide("TrayTidy").as_ptr(), MB_OK | MB_ICONERROR);
+                    show_error(hwnd, "Could not change Start with Windows.");
                 }
             } else if id == ID_HIDE_SELF {
                 let nid = tray_data(hwnd, 0);
@@ -590,14 +715,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 OWN_ICON_ADDED.store(false, Relaxed);
                 set_own_icon_hidden(true);
             } else if id == ID_EXIT {
-                apply(&HashSet::new()); // give every icon back before leaving
+                apply(&Rules::default()); // give every icon back before leaving
                 let nid = tray_data(hwnd, 0);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 PostQuitMessage(0);
+            } else if id == ID_NEW_BLACKLIST {
+                create_preset(hwnd, Mode::Blacklist);
+            } else if id == ID_NEW_WHITELIST {
+                create_preset(hwnd, Mode::Whitelist);
+            } else if id == ID_DEFAULT_PRESET {
+                select_preset(hwnd, None);
+            } else if id >= ID_PRESET_BASE {
+                let name = presets().lock().unwrap().named.keys().nth(id - ID_PRESET_BASE).cloned();
+                if let Some(name) = name {
+                    select_preset(hwnd, Some(name));
+                }
             } else if id >= ID_ICON_BASE {
                 let exe = menu_keys().lock().unwrap().get(id - ID_ICON_BASE).cloned();
                 if let Some(exe) = exe {
-                    toggle_exe(&exe);
+                    toggle_exe(hwnd, &exe);
                 }
             }
             0
@@ -655,6 +791,11 @@ fn main() {
             return;
         }
         load_config();
+        if let Some(path) = preset_path() {
+            if let Ok(saved) = Presets::load(&path) {
+                *presets().lock().unwrap() = saved;
+            }
+        }
         OWN_ICON_SHOWN.store(!own_icon_hidden(), Relaxed);
 
         let class = wide("TrayTidyWindow");
@@ -680,8 +821,7 @@ fn main() {
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Relaxed);
 
         update_own_icon(hwnd, true);
-        let wanted = hidden().lock().unwrap().clone();
-        apply(&wanted);
+        apply(&current_rules());
         SetTimer(hwnd, TIMER_ID, SCAN_EVERY_MS, None);
         if !from_autostart && legacy_autostart_enabled() {
             set_autostart(true);
