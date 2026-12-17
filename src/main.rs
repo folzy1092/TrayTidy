@@ -27,7 +27,9 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 mod presets;
+mod reliability;
 use presets::{Mode, Presets, Rules};
+use reliability::{restore_and_forget, save_before_apply};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_ICON: u32 = WM_APP + 3; // sent by a second launch of the exe
@@ -59,13 +61,19 @@ static OWN_ICON_ADDED: AtomicBool = AtomicBool::new(false);
 static CUR_ICON: AtomicIsize = AtomicIsize::new(0);
 static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new(); // exe names the user wants hidden
 static PRESETS: OnceLock<Mutex<Presets>> = OnceLock::new();
-static HIDDEN_BY_US: OnceLock<Mutex<HashMap<(isize, i32), bool>>> = OnceLock::new(); // (toolbar, button id)
+#[derive(Clone, Copy)]
+struct HiddenIcon {
+    owner: isize,
+    uid: u32,
+    via_toolbar: bool,
+}
+static HIDDEN_BY_US: OnceLock<Mutex<HashMap<(isize, i32), HiddenIcon>>> = OnceLock::new();
 static MENU_KEYS: OnceLock<Mutex<Vec<String>>> = OnceLock::new(); // exe name per menu item
 
 fn hidden() -> &'static Mutex<HashSet<String>> {
     HIDDEN.get_or_init(|| Mutex::new(HashSet::new()))
 }
-fn hidden_by_us() -> &'static Mutex<HashMap<(isize, i32), bool>> {
+fn hidden_by_us() -> &'static Mutex<HashMap<(isize, i32), HiddenIcon>> {
     HIDDEN_BY_US.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn menu_keys() -> &'static Mutex<Vec<String>> {
@@ -122,14 +130,24 @@ fn load_config() {
     }
 }
 
-fn save_config() {
-    let Some(path) = config_path() else { return };
+fn save_config(keys: &HashSet<String>) -> std::io::Result<()> {
+    let path = config_path().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "APPDATA is not available")
+    })?;
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    let mut names: Vec<String> = hidden().lock().unwrap().iter().cloned().collect();
-    names.sort();
-    let _ = std::fs::write(path, names.join("\n"));
+    let mut names: Vec<&str> = keys.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    // Write beside the old file, then replace it. A failed write or replace
+    // leaves the old choices intact and must not change the running rules.
+    let pending = path.with_extension("tmp");
+    let result = std::fs::write(&pending, names.join("\n"))
+        .and_then(|()| std::fs::rename(&pending, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&pending);
+    }
+    result
 }
 
 /// A marker file remembers that our own icon was hidden, so it stays hidden after a restart.
@@ -350,32 +368,37 @@ fn set_state_hidden(b: &TrayButton, hide: bool) -> bool {
 
 /// Fallback for icons explorer refuses to hide through its icon API (some system and elevated programs):
 /// the toolbar button is hidden directly. That works, but explorer keeps the empty slot.
-fn set_button_hidden(b: &TrayButton, hide: bool) {
-    send(b.toolbar, TB_HIDEBUTTON, b.id as usize, hide as isize);
+fn set_button_hidden(b: &TrayButton, hide: bool) -> bool {
+    send(b.toolbar, TB_HIDEBUTTON, b.id as usize, hide as isize).is_some_and(|result| result != 0)
 }
 
 /// Hides icons of programs in `wanted`, and shows again the ones we hid earlier that are no longer wanted.
 fn apply(rules: &Rules) {
     let mut ours = hidden_by_us().lock().unwrap();
+    // Known closed windows no longer own a tray button. A failed scan of a
+    // still-live toolbar is not evidence that its hidden icons disappeared.
+    ours.retain(|key, icon| unsafe { IsWindow(key.0 as HWND) != 0 && IsWindow(icon.owner as HWND) != 0 });
     for b in scan() {
         let key = (b.toolbar as isize, b.id);
+        if ours.get(&key).is_some_and(|icon| icon.owner != b.owner as isize || icon.uid != b.uid) {
+            // Explorer reused a button ID; do not restore an unrelated icon.
+            ours.remove(&key);
+        }
         if rules.hides(&b.exe, &b.key_one()) {
             if !b.hidden {
-                if set_state_hidden(&b, true) {
-                    ours.insert(key, false);
-                } else {
-                    set_button_hidden(&b, true);
-                    ours.insert(key, true);
+                let via_toolbar = !set_state_hidden(&b, true);
+                if !via_toolbar || set_button_hidden(&b, true) {
+                    ours.insert(key, HiddenIcon { owner: b.owner as isize, uid: b.uid, via_toolbar });
                 }
             }
-        } else if let Some(via_toolbar) = ours.remove(&key) {
-            if b.hidden {
-                if via_toolbar {
-                    set_button_hidden(&b, false);
+        } else {
+            restore_and_forget(&mut ours, &key, b.hidden, |icon| {
+                if icon.via_toolbar {
+                    set_button_hidden(&b, false)
                 } else {
-                    set_state_hidden(&b, false);
+                    set_state_hidden(&b, false)
                 }
-            }
+            });
         }
     }
 }
@@ -650,10 +673,14 @@ fn toggle_exe(hwnd: HWND, key: &str) {
             show_error(hwnd, "Could not save the template.");
         }
     } else {
-        let mut set = hidden().lock().unwrap();
-        toggle_key(&mut set, key);
-        drop(set);
-        save_config();
+        let saved = {
+            let mut set = hidden().lock().unwrap();
+            save_before_apply(&mut *set, |keys| toggle_key(keys, key), save_config)
+        };
+        if saved.is_err() {
+            show_error(hwnd, "Could not save the default list. No changes were applied.");
+            return;
+        }
     }
     apply(&current_rules());
 }
@@ -716,6 +743,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 set_own_icon_hidden(true);
             } else if id == ID_EXIT {
                 apply(&Rules::default()); // give every icon back before leaving
+                let restoration_pending = !hidden_by_us().lock().unwrap().is_empty();
+                if restoration_pending {
+                    show_error(hwnd, "Windows has not restored every icon. TrayTidy is still running. Try Exit again.");
+                    return 0;
+                }
                 let nid = tray_data(hwnd, 0);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 PostQuitMessage(0);
